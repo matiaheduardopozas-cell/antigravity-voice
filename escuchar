@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+import os
+import sys
+import glob
+import time
+import json
+import urllib.request
+import urllib.parse
+import subprocess
+import re
+import signal
+
+# Configuración del divisor de caracteres para la API de Google
+def split_text(text, max_chars=150):
+    words = text.split()
+    chunks = []
+    current_chunk = []
+    current_len = 0
+    for word in words:
+        if current_len + len(word) + 1 > max_chars:
+            chunks.append(" ".join(current_chunk))
+            current_chunk = [word]
+            current_len = len(word)
+        else:
+            current_chunk.append(word)
+            current_len += len(word) + 1
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+    return chunks
+
+# Configuración de velocidad de reproducción (ej. 1.45 es 45% más rápido)
+PLAYBACK_SPEED = 1.45
+
+# Código de idioma/acento (ej. 'es' para Latam, 'es-es' para España, 'es-mx' para México, 'es-us' para EE.UU.)
+VOICE_LOCALE = 'es'
+
+# Tono de la voz (1.0 es normal. Menores como 0.85 la hacen más grave/masculina; mayores como 1.15 la hacen más aguda)
+VOICE_PITCH = 0.85
+
+# Manejador de señal global para PAUSAR la lectura (SIGUSR1)
+def sigusr1_handler(signum, frame):
+    global active_process
+    if active_process:
+        print("\n[Lectura pausada vía atajo global]")
+        try:
+            active_process.send_signal(signal.SIGSTOP)
+        except Exception as e:
+            print(f"Error al pausar: {e}", file=sys.stderr)
+
+# Manejador de señal global para REANUDAR la lectura (SIGUSR2)
+def sigusr2_handler(signum, frame):
+    global active_process
+    if active_process:
+        print("\n[Lectura reanudada vía atajo global]")
+        try:
+            active_process.send_signal(signal.SIGCONT)
+        except Exception as e:
+            print(f"Error al reanudar: {e}", file=sys.stderr)
+
+active_process = None
+
+# Reproduce el texto usando mpv y Google TTS
+def speak(text):
+    global active_process
+    if not text.strip():
+        return
+    
+    chunks = split_text(text)
+    try:
+        for chunk in chunks:
+            url = f"https://translate.google.com/translate_tts?ie=UTF-8&tl={VOICE_LOCALE}&client=tw-ob&q=" + urllib.parse.quote(chunk)
+            headers = {'User-Agent': 'Mozilla/5.0'}
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req) as response:
+                    audio_data = response.read()
+                    active_process = subprocess.Popen(
+                        ['mpv', f'--speed={PLAYBACK_SPEED}', f'--af=rubberband=pitch-scale={VOICE_PITCH}', '--no-video', '--really-quiet', '-'],
+                        stdin=subprocess.PIPE
+                    )
+                    active_process.communicate(input=audio_data)
+                    active_process = None
+            except Exception as e:
+                print(f"Error al reproducir fragmento: {e}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("\n[Lectura interrumpida por el usuario]")
+        if active_process:
+            try:
+                active_process.terminate()
+                active_process.wait(timeout=1)
+            except Exception:
+                pass
+            active_process = None
+
+# Limpia el markdown para que no se lean los símbolos de código, enlaces, etc.
+def clean_markdown(text):
+    # Reemplazar bloques de código con un aviso corto
+    text = re.sub(r'```[\s\S]*?```', '[Bloque de código omitido]', text)
+    # Eliminar backticks de código en línea
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+    # Limpiar enlaces markdown: [texto](url) -> texto
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+    # Eliminar marcadores de encabezado (###, ##, #)
+    text = re.sub(r'#+\s+', '', text)
+    # Eliminar asteriscos y guiones bajos de negritas/itálicas
+    text = re.sub(r'[*_]', '', text)
+    # Eliminar etiquetas HTML
+    text = re.sub(r'<[^>]+>', '', text)
+    return text
+
+# Obtiene el log de conversación más reciente
+def get_latest_log():
+    home = os.path.expanduser('~')
+    logs_pattern = os.path.join(home, ".gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl")
+    files = glob.glob(logs_pattern)
+    if not files:
+        return None
+    # Devolver el archivo modificado más recientemente
+    return max(files, key=os.path.getmtime)
+
+def main():
+    # Registrar los manejadores para pausar (SIGUSR1) y reanudar (SIGUSR2)
+    signal.signal(signal.SIGUSR1, sigusr1_handler)
+    signal.signal(signal.SIGUSR2, sigusr2_handler)
+    
+    print("=" * 60)
+    print(" SISTEMA DE VOZ AUTOMÁTICA PARA ANTIGRAVITY ".center(60, "="))
+    print("=" * 60)
+    print("Monitoreando el chat para leer mis respuestas en voz alta...")
+    
+    current_log = get_latest_log()
+    if not current_log:
+        print("Esperando a que se inicie una conversación...")
+        while not current_log:
+            time.sleep(2)
+            current_log = get_latest_log()
+            
+    print(f"\n[Log Activo]: {current_log}\n")
+    print("Listo. Puedes escribirme en el chat. Mis respuestas se leerán solas.")
+    print("Presiona Ctrl+C para detener este script.")
+    print("-" * 60)
+    
+    # Abrir y posicionarse al final del archivo para leer solo lo nuevo
+    f = open(current_log, 'r', encoding='utf-8')
+    f.seek(0, os.SEEK_END)
+    
+    last_check_time = time.time()
+    
+    try:
+        while True:
+            # Verificar si el usuario ha iniciado una nueva conversación cada 4 segundos
+            if time.time() - last_check_time > 4:
+                last_check_time = time.time()
+                latest_log = get_latest_log()
+                if latest_log and latest_log != current_log:
+                    print(f"\n[Sistema]: Nueva conversación detectada. Cambiando log a:\n{latest_log}\n")
+                    f.close()
+                    current_log = latest_log
+                    f = open(current_log, 'r', encoding='utf-8')
+                    f.seek(0, os.SEEK_END)
+            
+            line = f.readline()
+            if not line:
+                time.sleep(0.5)
+                continue
+                
+            try:
+                data = json.loads(line)
+                # Filtrar mensajes que son respuestas mías (MODEL) completadas
+                if (data.get("source") == "MODEL" and 
+                    data.get("type") == "PLANNER_RESPONSE" and 
+                    data.get("status") == "DONE"):
+                    
+                    content = data.get("content")
+                    if content:
+                        clean_text = clean_markdown(content)
+                        # Mostrar el texto limpio que se va a hablar
+                        print(f"\n[Antigravity]: {clean_text}\n")
+                        speak(clean_text)
+            except Exception:
+                # Ignorar errores temporales de lectura (ej. JSON incompleto a medio escribir)
+                pass
+    except KeyboardInterrupt:
+        print("\n\nLector de voz finalizado. ¡Hasta luego!")
+        f.close()
+
+if __name__ == '__main__':
+    main()

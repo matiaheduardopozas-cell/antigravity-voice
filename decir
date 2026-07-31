@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+import sys
+import urllib.request
+import urllib.parse
+import subprocess
+
+def split_text(text, max_chars=150):
+    # Divide el texto en fragmentos de tamaño máximo sin cortar palabras
+    words = text.split()
+    chunks = []
+    current_chunk = []
+    current_len = 0
+    for word in words:
+        if current_len + len(word) + 1 > max_chars:
+            chunks.append(" ".join(current_chunk))
+            current_chunk = [word]
+            current_len = len(word)
+        else:
+            current_chunk.append(word)
+            current_len += len(word) + 1
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+    return chunks
+
+# Configuración de velocidad de reproducción (ej. 1.45 es 45% más rápido)
+PLAYBACK_SPEED = 1.45
+
+# Código de idioma/acento (ej. 'es' para Latam, 'es-es' para España, 'es-mx' para México, 'es-us' para EE.UU.)
+VOICE_LOCALE = 'es'
+
+# Tono de la voz (1.0 es normal. Menores como 0.85 la hacen más grave/masculina; mayores como 1.15 la hacen más aguda)
+VOICE_PITCH = 0.85
+
+def speak(text):
+    if not text.strip():
+        return
+    
+    chunks = split_text(text)
+    
+    for chunk in chunks:
+        # Codificamos el texto para la URL de Google Translate TTS
+        url = f"https://translate.google.com/translate_tts?ie=UTF-8&tl={VOICE_LOCALE}&client=tw-ob&q=" + urllib.parse.quote(chunk)
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req) as response:
+                audio_data = response.read()
+                # Reproducimos el audio enviándolo directamente al stdin de mpv con velocidad y tono ajustados
+                process = subprocess.Popen(
+                    ['mpv', f'--speed={PLAYBACK_SPEED}', f'--af=rubberband=pitch-scale={VOICE_PITCH}', '--no-video', '--really-quiet', '-'],
+                    stdin=subprocess.PIPE
+                )
+                process.communicate(input=audio_data)
+        except Exception as e:
+            print(f"Error al reproducir: {e}", file=sys.stderr)
+
+if __name__ == '__main__':
+    # Si recibimos argumentos los usamos, si no, leemos de la entrada estándar (stdin)
+    if len(sys.argv) > 1:
+        text = " ".join(sys.argv[1:])
+    else:
+        text = sys.stdin.read()
+    speak(text)
